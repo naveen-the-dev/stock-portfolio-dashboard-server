@@ -1,30 +1,28 @@
-import axios from "axios";
+import YahooFinance from "yahoo-finance2";
+
+const yahooFinance = new YahooFinance();
 
 /**
- * Fetch prices from Yahoo Finance
- * @param {string[]} symbols  → ["TCS.NS","INFY.NS"]
+ * Fetch current prices from Yahoo Finance
+ * @param {string[]} symbols
  */
-export const fetchYahooPrices = async (symbols = []) => {
-  if (!symbols.length) return {};
+export async function fetchYahooPrices(symbols = []) {
+  const results = {};
 
-  const url = "https://query1.finance.yahoo.com/v7/finance/quote";
+  for (const symbol of symbols) {
+    try {
+      const q = await yahooFinance.quote(`${symbol}.NS`);
 
-  const { data } = await axios.get(url, {
-    params: { symbols: symbols.join(",") },
-    headers: {
-      "User-Agent": "Mozilla/5.0", // VERY IMPORTANT
-    },
-    timeout: 10000,
-  });
-
-  const result = {};
-
-  for (const quote of data.quoteResponse.result || []) {
-    result[quote.symbol] = {
-      price: quote.regularMarketPrice,
-      time: new Date(quote.regularMarketTime * 1000),
-    };
+      if (q?.regularMarketPrice != null) {
+        results[symbol] = {
+          price: q.regularMarketPrice,
+          time: new Date(q.regularMarketTime * 1000),
+        };
+      }
+    } catch (err) {
+      console.error("❌ Yahoo error:", symbol, err.message);
+    }
   }
 
-  return result;
-};
+  return results;
+}

@@ -1,127 +1,147 @@
-import Stock from "../models/Stock.js";
-import Holding from "../models/Holding.js";
-import Transaction from "../models/Transaction.js";
-import { fetchFinnhubPrices } from "../services/finnhubPrice.service.js";
+import Lot from "../models/Lot.js";
+import StockMaster from "../models/StockMaster.js";
+import { getCurrentPrice } from "../services/price.service.js";
+import MarketPrice from "../models/MarketPrice.js";
 
-/* =====================================================
-   CREATE STOCK
-===================================================== */
-export const createStock = async (req, res) => {
+/**
+ * ===============================
+ * GET /portfolio
+ * Holdings summary (OPEN lots only)
+ * ===============================
+ */
+export async function getPortfolio(req, res) {
   try {
-    const { symbol, name, sector } = req.body;
+    const pipeline = [
+      { $match: { status: "OPEN", remainingQty: { $gt: 0 } } },
 
-    if (!symbol || !name || !sector) {
-      return res.status(400).json({ message: "Missing fields" });
-    }
+      // group by stock
+      {
+        $group: {
+          _id: "$symbol",
+          totalQty: { $sum: "$remainingQty" },
+          investedAmount: {
+            $sum: { $multiply: ["$remainingQty", "$buyPrice"] },
+          },
+        },
+      },
 
-    const exists = await Stock.findOne({ symbol });
-    if (exists) {
-      return res.status(409).json({ message: "Stock already exists" });
-    }
+      // 🔥 JOIN stock_master
+      {
+        $lookup: {
+          from: "stockmasters",
+          localField: "_id",
+          foreignField: "symbol",
+          as: "stock",
+        },
+      },
+      { $unwind: "$stock" },
 
-    const stock = await Stock.create({
-      symbol,
-      name,
-      sector,
-    });
+      // flatten
+      {
+        $addFields: {
+          symbol: "$_id",
+          sector: "$stock.sector",
+          industry: "$stock.industry",
+          name: "$stock.name",
+        },
+      },
 
-    res.status(201).json(stock);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-/* =====================================================
-   GET ALL STOCKS
-===================================================== */
-export const getStocks = async (req, res) => {
-  try {
-    const stocks = await Stock.find().sort({ name: 1 });
-    res.json(stocks);
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
-};
-
-/* =====================================================
-   REFRESH STOCK PRICES (STALE CHECK)
-===================================================== */
-const STALE_MINUTES = 240;
-
-export const refreshStockPrices = async (req, res) => {
-  try {
-    const stocks = await Stock.find();
-    const now = Date.now();
-
-    const staleStocks = stocks.filter((s) => {
-      if (!s.priceUpdatedAt) return true;
-      return (now - s.priceUpdatedAt.getTime()) / 60000 > STALE_MINUTES;
-    });
-
-    if (!staleStocks.length) {
-      return res.json({ updated: 0, message: "Prices are fresh" });
-    }
-
-    const symbols = staleStocks.map((s) => s.symbol);
+      { $project: { _id: 0, stock: 0 } },
+    ];
     
-    const prices = await fetchFinnhubPrices(symbols);
+    const rows = await Lot.aggregate(pipeline);
+    const result = [];
 
-    
+    for (const r of rows) {
+      const price = await getCurrentPrice(r.symbol);
 
-    let updated = 0;
+      result.push({
+        symbol: r.symbol,
+        name: r.name,
+        sector: r.sector,
+        industry: r.industry,
 
-    for (const stock of staleStocks) {
-      const p = prices[stock.symbol];
-      if (!p) continue;
+        totalQty: r.totalQty,
+        avgBuyPrice: r.investedAmount / r.totalQty,
+        investedAmount: r.investedAmount,
 
-      stock.latestPrice = p.price;
-      stock.priceUpdatedAt = p.time;
-      await stock.save();
-      updated++;
+        currentPrice: price,
+        marketValue: price * r.totalQty,
+        unrealizedPL: price * r.totalQty - r.investedAmount,
+      });
     }
 
-    res.json({ updated, symbols });
+    res.json(result);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("getPortfolio error:", err);
+    res.status(500).json({ message: "Failed to fetch portfolio" });
   }
-};
+}
 
-/* =====================================================
-   STOCK DETAILS (JOIN STOCK + HOLDING + TRANSACTIONS)
-===================================================== */
-export const getStockDetails = async (req, res) => {
+/**
+ * ===============================
+ * GET /stocks/:symbol/open-lots
+ * ===============================
+ */
+export async function getOpenLotsByStock(req, res) {
   try {
-    const { id } = req.params;
+    const { symbol } = req.params;
 
-    const stock = await Stock.findById(id);
+    // 1️⃣ Get stock meta (sector)
+    const stock = await StockMaster.findOne({ symbol }).lean();
+
     if (!stock) {
       return res.status(404).json({ message: "Stock not found" });
     }
 
-    const holding = await Holding.findOne({ stockId: id });
-    const transactions = await Transaction.find({ stockId: id }).sort({
-      createdAt: -1,
+    // 2️⃣ Get current market price
+    const priceDoc = await MarketPrice.findOne({ symbol }).lean();
+    const currentPrice = priceDoc?.price ?? 0;
+
+    // 3️⃣ Fetch OPEN lots
+    const lots = await Lot.find({
+      symbol,
+      status: "OPEN",
+      remainingQty: { $gt: 0 },
+    }).lean();
+
+    // 4️⃣ Derive values
+    const openLots = lots.map((lot) => {
+      const investedAmount = lot.remainingQty * lot.buyPrice;
+      const marketValue = lot.remainingQty * currentPrice;
+      const unrealizedPL = marketValue - investedAmount;
+
+      const holdingDays = Math.floor(
+        (Date.now() - new Date(lot.buyDate)) / (1000 * 60 * 60 * 24)
+      );
+
+      return {
+        lotId: lot._id,
+        symbol: lot.symbol,
+
+        // 🔥 sector context
+        sector: stock.sector,
+        industry: stock.industry,
+        name: stock.name,
+
+        buyDate: lot.buyDate,
+        buyPrice: lot.buyPrice,
+        originalQty: lot.originalQty,
+        remainingQty: lot.remainingQty,
+
+        investedAmount,
+        currentPrice,
+        marketValue,
+        unrealizedPL,
+        holdingDays,
+
+        broker: lot.broker,
+      };
     });
 
-    const qty = holding?.quantity || 0;
-    const avgPrice = holding?.avgPrice || 0;
-    const invested = qty * avgPrice;
-    const currentValue = qty * (stock.latestPrice || 0);
-    const pl = currentValue - invested;
-
-    res.json({
-      stock,
-      holding: {
-        quantity: qty,
-        avgPrice,
-        invested,
-        currentValue,
-        pl,
-        plPercent: invested ? ((pl / invested) * 100).toFixed(2) : 0,
-      },
-      transactions,
-    });
+    res.json(openLots);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    console.error("getOpenLotsByStock error:", err);
+    res.status(500).json({ message: "Failed to fetch open lots" });
   }
-};
+}
